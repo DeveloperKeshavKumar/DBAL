@@ -6,16 +6,16 @@
  * Core Foundation - Phase 1
  * Features: Connection pooling, basic query builder, prepared statements
  */
+namespace DatabaseLayer\Tests;
 
-require_once 'src/core/ConnectionPool.php';
-require_once 'src/core/QueryBuilder.php';
-require_once 'src/core/Database.php';
+require_once __DIR__ . '/../autoload.php';
 
-use DatabaseLayer\ConnectionPool;
-use DatabaseLayer\QueryBuilder;
-use DatabaseLayer\DatabaseLayer;
-
-
+use DatabaseLayer\Core\ConnectionPool;
+use DatabaseLayer\Core\QueryBuilder;
+use DatabaseLayer\Core\Database;
+use PDO;
+use InvalidArgumentException;
+use RuntimeException;
 
 class DatabaseTest
 {
@@ -36,7 +36,7 @@ class DatabaseTest
     {
         $this->testConnectionPool();
         $this->testQueryBuilder();
-        $this->testDatabaseLayer();
+        $this->testDatabase();
         $this->testTransactions();
 
         echo "\nTest Results:\n";
@@ -219,11 +219,11 @@ class DatabaseTest
         }
     }
 
-    private function testDatabaseLayer(): void
+    private function testDatabase(): void
     {
-        echo "\n=== Testing DatabaseLayer ===\n";
+        echo "\n=== Testing Database ===\n";
 
-        $db = new DatabaseLayer($this->config, 2);
+        $db = new Database($this->config, 2);
 
         // Test query builder execution
         $qb = $db->query()
@@ -278,7 +278,7 @@ class DatabaseTest
     {
         echo "\n=== Testing Transactions ===\n";
 
-        $db = new DatabaseLayer($this->config, 2);
+        $db = new Database($this->config, 2);
 
         // Test successful transaction
         try {

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace DatabaseLayer;
+namespace DatabaseLayer\Core;;
 
 use InvalidArgumentException;
 use RuntimeException;
