@@ -166,11 +166,57 @@ class DatabaseTest
 
         // Test SQL injection protection
         $qb = new QueryBuilder();
-        $qb->table('users; DROP TABLE users;--')
-           ->select(['*; DROP TABLE users;--']);
+        try {
+            $qb->table('users; DROP TABLE users;--');
+            $this->assert(false, 'Should reject invalid table names');
+        } catch (InvalidArgumentException $e) {
+            $this->assert(true, 'Rejects invalid table names');
+        }
+
+        // Test that valid names work
+        $qb = new QueryBuilder();
+        $qb->table('valid_table')->select('*');
         $sql = $qb->toSql();
-        $this->assert(strpos($sql['sql'], 'DROP') === false, 'Sanitizes table name');
-        $this->assert(strpos($sql['sql'], '--') === false, 'Sanitizes column names');
+        $this->assert(
+            strpos($sql['sql'], 'FROM `valid_table`') !== false &&
+                strpos($sql['sql'], 'DROP') === false,
+            'Accepts valid table names'
+        );
+
+        // Test table.column notation
+        $qb = new QueryBuilder();
+        $qb->table('valid.table')->select(['valid.table.column']);
+        $sql = $qb->toSql();
+        $this->assert(
+            strpos($sql['sql'], 'FROM `valid`.`table`') !== false &&
+                strpos($sql['sql'], 'SELECT `valid`.`table`.`column`') !== false,
+            'Handles valid table.column notation'
+        );
+
+        // Test wildcard support
+        $qb = new QueryBuilder();
+        $qb->table('users')->select('*');
+        $sql = $qb->toSql();
+        $this->assert(strpos($sql['sql'], 'SELECT * FROM') !== false, 'Handles wildcard');
+
+        // Test table.column notation
+        $qb = new QueryBuilder();
+        $qb->table('valid.table')->select(['valid.table.column']);
+        $sql = $qb->toSql();
+        $this->assert(
+            strpos($sql['sql'], 'FROM `valid`.`table`') !== false &&
+                strpos($sql['sql'], 'SELECT `valid`.`table`.`column`') !== false,
+            'Handles valid table.column notation'
+        );
+
+        // Test invalid identifiers
+        try {
+            $qb = new QueryBuilder();
+            $qb->table('users; DROP')->select('*');
+            $this->assert(false, 'Should reject invalid table names');
+        } catch (InvalidArgumentException $e) {
+            $this->assert(true, 'Rejects invalid table names');
+        }
     }
 
     private function testDatabaseLayer(): void

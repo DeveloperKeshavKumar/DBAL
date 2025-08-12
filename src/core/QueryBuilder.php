@@ -133,12 +133,35 @@ class QueryBuilder
         return ['sql' => $sql, 'bindings' => $this->bindings];
     }
     
-    private function escapeIdentifier(string $identifier): string
-    {
-        // Remove dangerous characters and escape with backticks
-        $identifier = preg_replace('/[^a-zA-Z0-9_]/', '', $identifier);
-        return "`{$identifier}`";
+private function escapeIdentifier(string $identifier): string
+{
+    // Special case for wildcard (*) which is valid in SQL SELECT statements
+    if ($identifier === '*') {
+        return '*';
     }
+
+    // Split identifier by dot in case it's table.column
+    $parts = explode('.', $identifier);
+    
+    foreach ($parts as &$part) {
+        // Skip processing for wildcard
+        if ($part === '*') {
+            continue;
+        }
+
+        // Check if the part contains any non-alphanumeric characters (except underscore)
+        if (preg_match('/[^a-zA-Z0-9_]/', $part)) {
+            throw new InvalidArgumentException("Invalid identifier: {$identifier}");
+        }
+
+        // Don't allow empty parts
+        if ($part === '') {
+            throw new InvalidArgumentException("Empty identifier");
+        }
+    }
+    
+    return implode('.', array_map(fn($p) => $p === '*' ? '*' : "`{$p}`", $parts));
+}
     
     private function validateOperator(string $operator): string
     {
