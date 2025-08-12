@@ -60,10 +60,7 @@ class Environment
 
     private function loadEnvironment(): void
     {
-        // Load from environment variables first
-        $this->environment = $_ENV['APP_ENV'] ?? $_SERVER['APP_ENV'] ?? 'production';
-
-        // Load .env file if exists
+        // Load .env first
         $envFile = $this->findEnvFile();
         if ($envFile && is_readable($envFile)) {
             $this->loadEnvFile($envFile);
@@ -71,10 +68,22 @@ class Environment
 
         // Load from $_ENV and $_SERVER (overrides .env)
         $this->loadFromGlobals();
+
+        // Set environment after all sources are loaded
+        $this->environment = $this->config['APP_ENV']
+            ?? $_ENV['APP_ENV']
+            ?? $_SERVER['APP_ENV']
+            ?? 'production';
     }
 
     private function findEnvFile(): ?string
     {
+        // Allow override via ENV_FILE_PATH
+        $customPath = getenv('ENV_FILE_PATH') ?: ($_ENV['ENV_FILE_PATH'] ?? $_SERVER['ENV_FILE_PATH'] ?? null);
+        if ($customPath && file_exists($customPath)) {
+            return $customPath;
+        }
+
         $paths = [
             getcwd() . '/.env',
             __DIR__ . '/../../.env',
@@ -90,6 +99,7 @@ class Environment
 
         return null;
     }
+
 
     private function loadEnvFile(string $file): void
     {
