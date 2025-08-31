@@ -1,31 +1,28 @@
 <?php
 
-declare(strict_types=1);
-
 namespace DatabaseLayer\Core;
 
-use DatabaseLayer\Logging\Logger;
 use PDO;
 use PDOException;
-use InvalidArgumentException;
 use RuntimeException;
+use InvalidArgumentException;
+use DatabaseLayer\Logging\Logger;
 
-/**
- * Database Connection Pool Manager
- * Handles connection reuse to minimize DB connections
- */
 class ConnectionPool
 {
-    private array $connections = [];
+    private array $availableConnections = [];
+    private array $activeConnections = [];
     private array $config;
     private int $maxConnections;
-    private int $activeConnections = 0;
     private Logger $logger;
+    private int $connectionTimeout;
+    private int $idleTimeout = 300; // 5 minutes
 
     public function __construct(array $config, int $maxConnections = 25)
     {
         $this->config = $config;
         $this->maxConnections = $maxConnections;
+        $this->connectionTimeout = $config['timeout'] ?? 5;
         $this->logger = Logger::getInstance();
 
         // Validate required config
@@ -40,31 +37,59 @@ class ConnectionPool
     public function getConnection(): PDO
     {
         try {
-            // Return existing available connection
-            if (!empty($this->connections)) {
-                $this->logger->debug('Reusing connection from pool');
-                return array_pop($this->connections);
+            // Clean up expired connections first
+            $this->cleanupExpiredConnections();
+
+            // Try to reuse an available connection
+            if (!empty($this->availableConnections)) {
+                $connectionId = array_key_first($this->availableConnections);
+                $connectionData = $this->availableConnections[$connectionId];
+
+                // Validate connection is still alive
+                if ($this->isConnectionAlive($connectionData['connection'])) {
+                    unset($this->availableConnections[$connectionId]);
+                    $this->activeConnections[$connectionId] = $connectionData;
+                    $this->logger->debug('Reusing connection from pool', ['id' => $connectionId]);
+                    return $connectionData['connection'];
+                } else {
+                    // Remove dead connection
+                    unset($this->availableConnections[$connectionId]);
+                }
             }
 
             // Create new connection if under limit
-            if ($this->activeConnections < $this->maxConnections) {
-                $this->logger->debug('Creating new connection');
+            if (count($this->activeConnections) < $this->maxConnections) {
                 return $this->createConnection();
             }
 
-            // Wait briefly and retry (simple backpressure)
-            usleep(10000); // 10ms
-            if (!empty($this->connections)) {
-                $this->logger->debug('Reusing connection after backoff');
-                return array_pop($this->connections);
+            // Wait briefly for a connection to become available
+            $waitTime = 0;
+            $maxWaitTime = 5000000; // 5 seconds in microseconds
+
+            while ($waitTime < $maxWaitTime) {
+                usleep(10000); // 10ms
+                $waitTime += 10000;
+
+                if (!empty($this->availableConnections)) {
+                    $connectionId = array_key_first($this->availableConnections);
+                    $connectionData = $this->availableConnections[$connectionId];
+
+                    if ($this->isConnectionAlive($connectionData['connection'])) {
+                        unset($this->availableConnections[$connectionId]);
+                        $this->activeConnections[$connectionId] = $connectionData;
+                        return $connectionData['connection'];
+                    } else {
+                        unset($this->availableConnections[$connectionId]);
+                    }
+                }
             }
 
-            // If we get here, throw exception
-            throw new RuntimeException('Connection pool exhausted and no connections available');
+            throw new RuntimeException('Connection pool exhausted and no connections available after timeout');
         } catch (RuntimeException $e) {
             $this->logger->critical('Connection pool error', [
                 'error' => $e->getMessage(),
-                'active_connections' => $this->activeConnections,
+                'active_connections' => count($this->activeConnections),
+                'available_connections' => count($this->availableConnections),
                 'max_connections' => $this->maxConnections
             ]);
             throw $e;
@@ -73,9 +98,28 @@ class ConnectionPool
 
     public function releaseConnection(PDO $connection): void
     {
-        if (count($this->connections) < $this->maxConnections) {
-            $this->connections[] = $connection;
+        // Find the connection in active connections
+        $connectionId = null;
+        foreach ($this->activeConnections as $id => $data) {
+            if ($data['connection'] === $connection) {
+                $connectionId = $id;
+                break;
+            }
         }
+
+        if ($connectionId === null) {
+            $this->logger->warning('Attempted to release unknown connection');
+            return;
+        }
+
+        // Move from active to available - THIS WAS MISSING
+        $connectionData = $this->activeConnections[$connectionId];
+        $connectionData['last_used'] = time();
+
+        unset($this->activeConnections[$connectionId]);
+        $this->availableConnections[$connectionId] = $connectionData;
+
+        $this->logger->debug('Connection released to pool', ['id' => $connectionId]);
     }
 
     private function createConnection(): PDO
@@ -92,14 +136,24 @@ class ConnectionPool
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
             PDO::ATTR_EMULATE_PREPARES => false,
             PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci",
-            PDO::ATTR_TIMEOUT => $this->config['timeout'] ?? 5,
-            PDO::ATTR_PERSISTENT => false, // We handle pooling ourselves
+            PDO::ATTR_TIMEOUT => $this->connectionTimeout,
+            PDO::ATTR_PERSISTENT => false,
+            PDO::MYSQL_ATTR_USE_BUFFERED_QUERY => true,
         ];
 
         try {
             $pdo = new PDO($dsn, $this->config['username'], $this->config['password'], $options);
-            $this->activeConnections++;
-            $this->logger->info('New database connection established');
+
+            $connectionId = uniqid('conn_', true);
+            $connectionData = [
+                'connection' => $pdo,
+                'created_at' => time(),
+                'last_used' => time()
+            ];
+
+            $this->activeConnections[$connectionId] = $connectionData;
+            $this->logger->info('New database connection established', ['id' => $connectionId]);
+
             return $pdo;
         } catch (PDOException $e) {
             $this->logger->error('Connection failed', ['error' => $e->getMessage()]);
@@ -107,12 +161,42 @@ class ConnectionPool
         }
     }
 
+    private function isConnectionAlive(PDO $connection): bool
+    {
+        try {
+            $connection->query('SELECT 1');
+            return true;
+        } catch (PDOException $e) {
+            return false;
+        }
+    }
+
+    private function cleanupExpiredConnections(): void
+    {
+        $currentTime = time();
+
+        foreach ($this->availableConnections as $id => $data) {
+            if (($currentTime - $data['last_used']) > $this->idleTimeout) {
+                unset($this->availableConnections[$id]);
+                $this->logger->debug('Removed expired connection', ['id' => $id]);
+            }
+        }
+    }
+
     public function getStats(): array
     {
         return [
-            'available_connections' => count($this->connections),
-            'active_connections' => $this->activeConnections,
-            'max_connections' => $this->maxConnections
+            'available_connections' => count($this->availableConnections),
+            'active_connections' => count($this->activeConnections),
+            'max_connections' => $this->maxConnections,
+            'total_connections' => count($this->availableConnections) + count($this->activeConnections)
         ];
+    }
+
+    public function closeAllConnections(): void
+    {
+        $this->availableConnections = [];
+        $this->activeConnections = [];
+        $this->logger->info('All connections closed');
     }
 }

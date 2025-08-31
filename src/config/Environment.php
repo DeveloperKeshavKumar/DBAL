@@ -167,4 +167,20 @@ class Environment
 
         return $value;
     }
+
+    public function getSecurityConfig(): array
+    {
+        return [
+            'rate_limiting' => $this->get('SECURITY_RATE_LIMITING', true),
+            'query_validation' => $this->get('SECURITY_QUERY_VALIDATION', true),
+            'connection_encryption' => $this->get('SECURITY_CONNECTION_ENCRYPTION', true),
+            'max_query_length' => (int) $this->get('SECURITY_MAX_QUERY_LENGTH', 10000),
+            'allowed_file_types' => explode(',', $this->get('SECURITY_ALLOWED_FILE_TYPES', 'jpg,png,pdf')),
+        ];
+    }
+
+    public function isDatabaseEncryptionRequired(): bool
+    {
+        return $this->get('DB_SSL_REQUIRED', false);
+    }
 }

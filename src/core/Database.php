@@ -2,14 +2,14 @@
 
 declare(strict_types=1);
 
-namespace DatabaseLayer\Core;;
+namespace DatabaseLayer\Core;
 
-use DatabaseLayer\Config\DatabaseConfig;
-use DatabaseLayer\Logging\Logger;
 use PDO;
 use PDOException;
-use InvalidArgumentException;
 use RuntimeException;
+use InvalidArgumentException;
+use DatabaseLayer\Config\DatabaseConfig;
+use DatabaseLayer\Logging\Logger;
 
 /**
  * Main Database Layer Class
@@ -20,24 +20,23 @@ class Database
     private ?PDO $currentConnection = null;
     private bool $inTransaction = false;
     private Logger $logger;
+    private int $transactionDepth = 0;
 
-    public function __construct(array $config, int $maxConnections = 10)
+    public function __construct(array $config, ?int $maxConnections = null)
     {
-        if ($config === null) {
-            $dbConfig = new DatabaseConfig();
-            $config = $dbConfig->getDatabaseConfig();
-            $maxConnections = $maxConnections ?? $dbConfig->getMaxConnections();
+        if ($config instanceof DatabaseConfig) {
+            $config = $config->getDatabaseConfig();
+            $maxConnections = $maxConnections ?? $config->getMaxConnections();
         }
 
-        $this->pool = new ConnectionPool($config, $maxConnections);
-
+        $this->pool = new ConnectionPool($config, $maxConnections ?? 25);
         $this->logger = Logger::getInstance();
         $this->logger->connection('initialized');
     }
 
     public function query(): QueryBuilder
     {
-        return new QueryBuilder();
+        return new QueryBuilder($this);
     }
 
     public function execute(QueryBuilder $builder): array
@@ -52,14 +51,35 @@ class Database
         $startTime = microtime(true);
 
         try {
+            // Log the query for debugging
+            $this->logger->debug('Executing SQL query', [
+                'sql' => $sql,
+                'bindings' => $bindings
+            ]);
+
             $statement = $connection->prepare($sql);
             $statement->execute($bindings);
-            $result = $statement->fetchAll();
+
+            // CRITICAL: Force associative array fetch mode for all SELECT-like queries
+            if (
+                stripos(trim($sql), 'SELECT') === 0 ||
+                stripos(trim($sql), 'DESCRIBE') === 0 ||
+                stripos(trim($sql), 'SHOW') === 0
+            ) {
+                $result = $statement->fetchAll(PDO::FETCH_ASSOC);
+            } elseif (stripos(trim($sql), 'INSERT') === 0) {
+                $result = [
+                    'last_insert_id' => (int) $connection->lastInsertId(),
+                    'affected_rows' => $statement->rowCount()
+                ];
+            } else {
+                $result = ['affected_rows' => $statement->rowCount()];
+            }
 
             $executionTime = microtime(true) - $startTime;
             $this->logger->query($sql, $bindings, $executionTime);
 
-            if ($executionTime > 1.0) { // 1 second threshold
+            if ($executionTime > 1.0) {
                 $this->logger->slowQuery($sql, $bindings, $executionTime);
             }
 
@@ -67,17 +87,20 @@ class Database
                 $this->releaseConnection($connection);
             }
 
-            return $result;
+            return is_array($result) ? $result : [];
         } catch (PDOException $e) {
             $this->logger->error('Query failed', [
                 'sql' => $sql,
-                'error' => $e->getMessage()
+                'bindings' => $bindings,
+                'error' => $e->getMessage(),
+                'pdo_error_code' => $e->getCode()
             ]);
 
             if (!$this->inTransaction) {
                 $this->releaseConnection($connection);
             }
-            throw new RuntimeException('Query execution failed: ' . $e->getMessage());
+
+            throw new RuntimeException('Query execution failed: ' . $e->getMessage(), 0, $e);
         }
     }
 
@@ -87,6 +110,7 @@ class Database
             throw new InvalidArgumentException('Insert data cannot be empty');
         }
 
+        // Sanitize table name
         $table = preg_replace('/[^a-zA-Z0-9_]/', '', $table);
         $columns = array_keys($data);
         $placeholders = array_map(fn($col) => ":{$col}", $columns);
@@ -103,7 +127,6 @@ class Database
         try {
             $statement = $connection->prepare($sql);
             $statement->execute($data);
-
             $lastId = (int) $connection->lastInsertId();
 
             if (!$this->inTransaction) {
@@ -115,46 +138,69 @@ class Database
             if (!$this->inTransaction) {
                 $this->releaseConnection($connection);
             }
-            throw new RuntimeException('Insert failed: ' . $e->getMessage());
+
+            throw new RuntimeException('Insert failed: ' . $e->getMessage(), 0, $e);
         }
     }
 
     public function beginTransaction(): void
     {
-        $this->logger->debug('Starting transaction');
-        if ($this->inTransaction) {
-            throw new RuntimeException('Transaction already in progress');
-        }
+        $this->logger->debug('Starting transaction', ['depth' => $this->transactionDepth]);
 
-        $this->currentConnection = $this->pool->getConnection();
-        $this->currentConnection->beginTransaction();
-        $this->inTransaction = true;
+        if (!$this->inTransaction) {
+            $this->currentConnection = $this->pool->getConnection();
+            $this->currentConnection->beginTransaction();
+            $this->inTransaction = true;
+            $this->transactionDepth = 1;
+        } else {
+            // Use savepoints for nested transactions
+            $savepointName = 'sp_' . $this->transactionDepth;
+            $this->currentConnection->exec("SAVEPOINT {$savepointName}");
+            $this->transactionDepth++;
+        }
     }
 
     public function commit(): void
     {
-        $this->logger->debug('Committing transaction');
+        $this->logger->debug('Committing transaction', ['depth' => $this->transactionDepth]);
+
         if (!$this->inTransaction) {
             throw new RuntimeException('No transaction in progress');
         }
 
-        $this->currentConnection->commit();
-        $this->pool->releaseConnection($this->currentConnection);
-        $this->currentConnection = null;
-        $this->inTransaction = false;
+        $this->transactionDepth--;
+
+        if ($this->transactionDepth === 0) {
+            $this->currentConnection->commit();
+            $this->pool->releaseConnection($this->currentConnection);
+            $this->currentConnection = null;
+            $this->inTransaction = false;
+        }
+
+        // For nested transactions, we don't need to do anything special
+        // The savepoint will be automatically released
     }
 
     public function rollback(): void
     {
-        $this->logger->warning('Rolling back transaction');
+        $this->logger->warning('Rolling back transaction', ['depth' => $this->transactionDepth]);
+
         if (!$this->inTransaction) {
             throw new RuntimeException('No transaction in progress');
         }
 
-        $this->currentConnection->rollBack();
-        $this->pool->releaseConnection($this->currentConnection);
-        $this->currentConnection = null;
-        $this->inTransaction = false;
+        if ($this->transactionDepth === 1) {
+            $this->currentConnection->rollBack();
+            $this->pool->releaseConnection($this->currentConnection);
+            $this->currentConnection = null;
+            $this->inTransaction = false;
+            $this->transactionDepth = 0;
+        } else {
+            // Rollback to savepoint
+            $savepointName = 'sp_' . ($this->transactionDepth - 1);
+            $this->currentConnection->exec("ROLLBACK TO SAVEPOINT {$savepointName}");
+            $this->transactionDepth--;
+        }
     }
 
     private function getConnection(): PDO
@@ -176,5 +222,29 @@ class Database
     public function getPoolStats(): array
     {
         return $this->pool->getStats();
+    }
+
+    public function exists(string $table, array $conditions): bool
+    {
+        $query = $this->query()->from($table);
+
+        foreach ($conditions as $column => $value) {
+            $query->where($column, '=', $value);
+        }
+
+        $result = $this->execute($query->limit(1));
+        return !empty($result);
+    }
+
+    public function count(string $table, array $conditions = []): int
+    {
+        $query = $this->query()->from($table)->select(['COUNT(*) as count']);
+
+        foreach ($conditions as $column => $value) {
+            $query->where($column, '=', $value);
+        }
+
+        $result = $this->execute($query);
+        return (int) ($result[0]['count'] ?? 0);
     }
 }
