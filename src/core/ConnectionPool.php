@@ -139,6 +139,7 @@ class ConnectionPool
             PDO::ATTR_TIMEOUT => $this->connectionTimeout,
             PDO::ATTR_PERSISTENT => false,
             PDO::MYSQL_ATTR_USE_BUFFERED_QUERY => true,
+            PDO::MYSQL_ATTR_MULTI_STATEMENTS => true
         ];
 
         try {

@@ -34,6 +34,19 @@ class Database
         $this->logger->connection('initialized');
     }
 
+    public function getExistingTables(): array
+    {
+        $result = $this->rawQuery("SHOW TABLES");
+        return array_column($result, 'Tables_in_' . $this->getDatabaseName());
+    }
+
+    private function getDatabaseName(): string
+    {
+        $config = new DatabaseConfig();
+        $dbConfig = $config->getDatabaseConfig();
+        return $dbConfig['database'];
+    }
+
     public function query(): QueryBuilder
     {
         return new QueryBuilder($this);
@@ -43,6 +56,45 @@ class Database
     {
         $query = $builder->toSql();
         return $this->rawQuery($query['sql'], $query['bindings']);
+    }
+
+    // Add this method to your Database class
+    public function exec(string $sql): int
+    {
+        $connection = $this->getConnection();
+        $startTime = microtime(true);
+
+        try {
+            $this->logger->debug('Executing SQL (multi-statement)', ['sql' => $sql]);
+
+            // Use PDO::exec() for DDL statements and multiple statements
+            $affectedRows = $connection->exec($sql);
+
+            $executionTime = microtime(true) - $startTime;
+            $this->logger->query($sql, [], $executionTime);
+
+            if ($executionTime > 1.0) {
+                $this->logger->slowQuery($sql, [], $executionTime);
+            }
+
+            if (!$this->inTransaction) {
+                $this->releaseConnection($connection);
+            }
+
+            return $affectedRows;
+        } catch (PDOException $e) {
+            $this->logger->error('Exec failed', [
+                'sql' => $sql,
+                'error' => $e->getMessage(),
+                'pdo_error_code' => $e->getCode()
+            ]);
+
+            if (!$this->inTransaction) {
+                $this->releaseConnection($connection);
+            }
+
+            throw new RuntimeException('Exec failed: ' . $e->getMessage(), 0, $e);
+        }
     }
 
     public function rawQuery(string $sql, array $bindings = []): array
@@ -158,6 +210,11 @@ class Database
             $this->currentConnection->exec("SAVEPOINT {$savepointName}");
             $this->transactionDepth++;
         }
+    }
+
+    public function inTransaction(): bool
+    {
+        return $this->inTransaction;
     }
 
     public function commit(): void

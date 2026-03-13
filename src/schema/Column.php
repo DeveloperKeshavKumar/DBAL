@@ -1,4 +1,5 @@
 <?php
+
 namespace DatabaseLayer\Schema;
 
 class Column
@@ -50,6 +51,14 @@ class Column
     public static function bigInt(string $name): self
     {
         return new self($name, 'BIGINT');
+    }
+
+    public function unsigned(): self
+    {
+        if (str_contains($this->type, 'INT') || str_contains($this->type, 'DECIMAL')) {
+            $this->type .= ' UNSIGNED';
+        }
+        return $this;
     }
 
     public static function boolean(string $name): self
